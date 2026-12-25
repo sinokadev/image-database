@@ -2,75 +2,128 @@ import json
 import uuid
 import os
 import logging
+import threading
+import tempfile
 from logging.handlers import TimedRotatingFileHandler
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
+from typing import Any, Optional, Union
 
 import dotenv
 from jose import jwt, JWTError
+from pydantic import BaseModel
 
-from fastapi import FastAPI, Request, UploadFile, Form, HTTPException, status, Cookie, Depends
-from fastapi.responses import HTMLResponse, RedirectResponse, Response
+from fastapi import (
+    FastAPI,
+    APIRouter,
+    Request,
+    UploadFile,
+    File,
+    Form,
+    HTTPException,
+    status,
+    Cookie,
+    Header,
+    Depends,
+)
+from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
 # --------------------
-# init
+# config & init
 # --------------------
 
 dotenv.load_dotenv()
 
+
+def parse_bool_env(name: str, default: bool = False) -> bool:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def parse_int_env(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = int(raw.strip())
+        return value if value > 0 else default
+    except ValueError:
+        return default
+
+
+DISABLE_WEB_UI = parse_bool_env("DISABLE_WEB_UI", False)
+ENABLE_STATIC_IMAGES = parse_bool_env("ENABLE_STATIC_IMAGES", True)
+PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "").strip().rstrip("/")
+MAX_UPLOAD_MB = parse_int_env("MAX_UPLOAD_MB", 15)
+MAX_UPLOAD_BYTES = MAX_UPLOAD_MB * 1024 * 1024
+ALLOWED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".gif", ".webp"}
+UPLOAD_CHUNK_SIZE = 1024 * 1024  # 1 MiB
+
 # Logging
-os.makedirs('logs', exist_ok=True)
+os.makedirs("logs", exist_ok=True)
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
 
-handler = TimedRotatingFileHandler(
-    'logs/info.log', 
-    when="midnight", 
-    interval=1, 
-    backupCount=7,
-    encoding='utf-8'
-)
-
-handler.suffix = "%Y-%m-%d"
-
-formatter = logging.Formatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s')
-handler.setFormatter(formatter)
-
-logger.addHandler(handler)
+if not logger.handlers:
+    handler = TimedRotatingFileHandler(
+        "logs/info.log",
+        when="midnight",
+        interval=1,
+        backupCount=7,
+        encoding="utf-8",
+    )
+    handler.suffix = "%Y-%m-%d"
+    formatter = logging.Formatter(
+        "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
+    )
+    handler.setFormatter(formatter)
+    logger.addHandler(handler)
 
 # FastAPI
-app = FastAPI()
+app = FastAPI(
+    docs_url=None if DISABLE_WEB_UI else "/docs",
+    redoc_url=None if DISABLE_WEB_UI else "/redoc",
+    openapi_url=None if DISABLE_WEB_UI else "/openapi.json",
+)
 
-# Path
+# Paths
 IMAGES_DIR = Path("images")
 META_PATH = Path("metadata.json")
 USER_PATH = Path("user.json")
 
 IMAGES_DIR.mkdir(exist_ok=True)
 
-app.mount("/images", StaticFiles(directory="images"), name="images")
-app.mount("/static", StaticFiles(directory="static"), name="static")
+if ENABLE_STATIC_IMAGES:
+    app.mount("/images", StaticFiles(directory=str(IMAGES_DIR)), name="images")
 
-# Jinja
-templates = Jinja2Templates(directory="templates")
+templates: Optional[Jinja2Templates] = None
+if not DISABLE_WEB_UI:
+    app.mount("/static", StaticFiles(directory="static"), name="static")
+    templates = Jinja2Templates(directory="templates")
 
 # --------------------
-# utils
+# storage & cache
 # --------------------
 
-IMAGES_CACHE = []
-IMAGES_MTIME = 0
+METADATA_LOCK = threading.Lock()
+IMAGES_CACHE: list[dict[str, Any]] = []
+IMAGES_MTIME: float = 0.0
 
-def load_images_cached():
+
+def _load_images_unlocked() -> list[dict[str, Any]]:
     global IMAGES_CACHE, IMAGES_MTIME
 
     try:
         mtime = META_PATH.stat().st_mtime
     except FileNotFoundError:
-        return []
+        IMAGES_CACHE = []
+        IMAGES_MTIME = 0.0
+        return IMAGES_CACHE
 
     if IMAGES_MTIME != mtime:
         with META_PATH.open("r", encoding="utf-8") as f:
@@ -79,10 +132,49 @@ def load_images_cached():
 
     return IMAGES_CACHE
 
-USERS_CACHE = {}
-USERS_MTIME = 0
 
-def load_users_cached():
+def _save_images_unlocked(data: list[dict[str, Any]]) -> None:
+    global IMAGES_CACHE, IMAGES_MTIME
+
+    META_PATH.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=META_PATH.parent,
+        prefix=".metadata.",
+        suffix=".tmp",
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_name, META_PATH)
+    except Exception:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+        raise
+
+    IMAGES_CACHE = data
+    try:
+        IMAGES_MTIME = META_PATH.stat().st_mtime
+    except FileNotFoundError:
+        IMAGES_MTIME = 0.0
+
+
+def load_images() -> list[dict[str, Any]]:
+    with METADATA_LOCK:
+        return list(_load_images_unlocked())
+
+
+def save_images(data: list[dict[str, Any]]) -> None:
+    with METADATA_LOCK:
+        _save_images_unlocked(data)
+
+
+USERS_CACHE: dict[str, dict[str, Any]] = {}
+USERS_MTIME: float = 0.0
+
+
+def load_users_cached() -> dict[str, dict[str, Any]]:
     global USERS_CACHE, USERS_MTIME
 
     try:
@@ -98,260 +190,491 @@ def load_users_cached():
     return USERS_CACHE
 
 
-def load_images() -> list:
-    return load_images_cached()
-
-def save_images(data):
-    global IMAGES_CACHE, IMAGES_MTIME
-
-    META_PATH.write_text(
-        json.dumps(data, ensure_ascii=False, indent=2),
-        encoding="utf-8"
-    )
-
-    # 캐시 업데이트
-    IMAGES_CACHE = data
-
-    # 파일 시스템에서 다시 mtime 가져오기
-    try:
-        IMAGES_MTIME = META_PATH.stat().st_mtime
-    except FileNotFoundError:
-        IMAGES_MTIME = 0
-
-
-def load_users():
+def load_users() -> dict[str, dict[str, Any]]:
     return load_users_cached()
 
+
+# --------------------
+# auth & helpers
+# --------------------
+
+def get_jwt_secret() -> str:
+    secret = os.environ.get("JWT_SECRET")
+    if not secret:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="JWT_SECRET is not configured",
+        )
+    return secret
+
+
+def decode_jwt_subject(token: str) -> str:
+    try:
+        payload = jwt.decode(token, get_jwt_secret(), algorithms=["HS256"])
+        sub = payload.get("sub")
+        if not sub or not isinstance(sub, str):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid JWT token",
+            )
+        return sub
+    except JWTError:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid JWT token",
+        )
+
+
 def verify_permission(required_role: str):
-    async def _verify(access_token: str = Cookie(None)):
-        users: dict = load_users()
+    async def _verify(
+        authorization: Optional[str] = Header(default=None),
+        access_token: Optional[str] = Cookie(default=None),
+    ) -> dict[str, Any]:
+        users = load_users()
+        user_token: Optional[str] = None
 
-        if not access_token:
-            raise HTTPException(status_code=401, detail="Missing JWT token")
-
-        try:
-            payload = jwt.decode(access_token, os.environ["JWT_SECRET"], algorithms=["HS256"])
-            user_token = payload.get("sub")
-        except JWTError:
-            raise HTTPException(status_code=401, detail="Invalid JWT token")
+        if authorization is not None:
+            parts = authorization.strip().split(None, 1)
+            if len(parts) != 2 or parts[0].lower() != "bearer" or not parts[1].strip():
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="Invalid Authorization header",
+                )
+            bearer_token = parts[1].strip()
+            if bearer_token in users:
+                user_token = bearer_token
+            else:
+                user_token = decode_jwt_subject(bearer_token)
+        elif access_token:
+            user_token = decode_jwt_subject(access_token)
+        else:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Missing authentication token",
+            )
 
         user = users.get(user_token)
-
         if not user:
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not a registered token")
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Not a registered token",
+            )
 
-        permissions = user.get("permission", [])
+        permissions = list(user.get("permission", []))
+        if required_role not in permissions:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Permission denied",
+            )
 
-        if required_role in permissions:
-            return user.get("name", "Unknown User")
-        else:
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Permission denied")
-            
+        return {
+            "token": user_token,
+            "name": user.get("name", "Unknown User"),
+            "permission": permissions,
+        }
+
     return _verify
 
 
 def normalize(s: str) -> str:
     return s.replace(" ", "").lower()
 
-# --------------------
-# routes
-# --------------------
 
-@app.get("/", response_class=HTMLResponse)
-def index(request: Request, q: str = ""):
+def parse_meta(meta: Union[str, list[str], None]) -> list[str]:
+    if meta is None:
+        return []
+    if isinstance(meta, list):
+        return [str(m).strip() for m in meta if str(m).strip()]
+    return [m.strip() for m in meta.split(",") if m.strip()]
+
+
+def search_images(q: str = "") -> list[dict[str, Any]]:
     images = load_images()
     query = normalize(q)
 
-    if query:
-        images = [
-            m for m in images
-            if query in normalize(m["title"])
-            or any(query in normalize(meta) for meta in m["meta"])
-        ]
+    if not query:
+        return images
 
+    return [
+        m for m in images
+        if query in normalize(m.get("title", ""))
+        or any(query in normalize(meta) for meta in m.get("meta", []))
+    ]
+
+
+def build_image_url(request: Request, image_name: str) -> str:
+    base = PUBLIC_BASE_URL or str(request.base_url).rstrip("/")
+    return f"{base}/images/{image_name}"
+
+
+def serialize_image(request: Request, item: dict[str, Any]) -> dict[str, Any]:
+    return {
+        **item,
+        "url": build_image_url(request, item["image"]),
+    }
+
+
+def validate_image_name(image_name: str) -> str:
+    if (
+        not image_name
+        or image_name in {".", ".."}
+        or Path(image_name).name != image_name
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid image name",
+        )
+    return image_name
+
+
+def resolve_image_path(image_name: str) -> Path:
+    safe_name = validate_image_name(image_name)
+    images_root = IMAGES_DIR.resolve()
+    candidate = (images_root / safe_name).resolve()
+    if not candidate.is_relative_to(images_root):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid image path",
+        )
+    return candidate
+
+
+def check_image_permission(
+    item: dict[str, Any],
+    current_user: dict[str, Any],
+    action: str,
+) -> None:
+    if "admin" in current_user.get("permission", []):
+        return
+
+    uploaded_by = item.get("uploaded_by")
+    if not uploaded_by or uploaded_by != current_user["name"]:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"You can only {action} your own images.",
+        )
+
+
+async def read_validated_upload(image: UploadFile) -> tuple[str, bytes]:
+    original_name = Path(image.filename or "").name
+    ext = Path(original_name).suffix.lower()
+    if ext not in ALLOWED_EXTENSIONS:
+        allowed = ", ".join(sorted(ALLOWED_EXTENSIONS))
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Unsupported file extension. Allowed: {allowed}",
+        )
+
+    chunks: list[bytes] = []
+    total_size = 0
+    while True:
+        chunk = await image.read(UPLOAD_CHUNK_SIZE)
+        if not chunk:
+            break
+        total_size += len(chunk)
+        if total_size > MAX_UPLOAD_BYTES:
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail=f"File too large. Max allowed size is {MAX_UPLOAD_MB} MB.",
+            )
+        chunks.append(chunk)
+
+    if total_size == 0:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Uploaded file is empty",
+        )
+
+    return ext, b"".join(chunks)
+
+
+async def create_image_record(
+    image: UploadFile,
+    title: Optional[str],
+    meta: str,
+    current_user: dict[str, Any],
+) -> dict[str, Any]:
+    ext, content = await read_validated_upload(image)
+    filename = f"{uuid.uuid4().hex}{ext}"
+    image_path = resolve_image_path(filename)
+
+    resolved_title = (title or "").strip()
+    if not resolved_title:
+        resolved_title = Path(image.filename or filename).name
+
+    image_path.write_bytes(content)
+
+    new_item: dict[str, Any] = {
+        "image": filename,
+        "title": resolved_title,
+        "meta": parse_meta(meta),
+        "uploaded_by": current_user["name"],
+    }
+
+    try:
+        with METADATA_LOCK:
+            images = list(_load_images_unlocked())
+            images.append(new_item)
+            _save_images_unlocked(images)
+    except Exception:
+        if image_path.exists():
+            image_path.unlink()
+        raise
+
+    logger.info(f"Upload image ({filename}, {current_user['name']})")
+    return new_item
+
+
+def update_image_record(
+    image_name: str,
+    current_user: dict[str, Any],
+    title: Optional[str] = None,
+    meta: Union[str, list[str], None] = None,
+) -> dict[str, Any]:
+    safe_name = validate_image_name(image_name)
+
+    with METADATA_LOCK:
+        images = list(_load_images_unlocked())
+        item = next((i for i in images if i["image"] == safe_name), None)
+
+        if not item:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Image not found",
+            )
+
+        check_image_permission(item, current_user, "edit")
+
+        if title is not None:
+            item["title"] = title
+        if meta is not None:
+            item["meta"] = parse_meta(meta)
+
+        updated_item = dict(item)
+        _save_images_unlocked(images)
+
+    logger.info(f"Edit image ({safe_name}, {current_user['name']})")
+    return updated_item
+
+
+def delete_image_record(image_name: str, current_user: dict[str, Any]) -> str:
+    safe_name = validate_image_name(image_name)
+    image_path = resolve_image_path(safe_name)
+
+    with METADATA_LOCK:
+        images = list(_load_images_unlocked())
+        item = next((i for i in images if i["image"] == safe_name), None)
+
+        if not item:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Image not found",
+            )
+
+        check_image_permission(item, current_user, "delete")
+
+        remaining = [i for i in images if i["image"] != safe_name]
+        _save_images_unlocked(remaining)
+
+    if image_path.exists() and image_path.is_file():
+        image_path.unlink()
+
+    logger.info(f"Delete image ({safe_name}, {current_user['name']})")
+    return safe_name
+
+
+# --------------------
+# API schemas & routes
+# --------------------
+
+class ImageUpdatePayload(BaseModel):
+    title: Optional[str] = None
+    meta: Union[list[str], str, None] = None
+
+
+api_router = APIRouter(prefix="/api")
+
+
+@api_router.get("/images")
+def api_list_images(request: Request, q: str = ""):
+    images = search_images(q)
+    return {
+        "count": len(images),
+        "images": [serialize_image(request, item) for item in images],
+    }
+
+
+@api_router.post("/images", status_code=status.HTTP_201_CREATED)
+async def api_upload_image(
+    request: Request,
+    image: UploadFile = File(...),
+    title: Optional[str] = Form(default=None),
+    meta: str = Form(default=""),
+    current_user: dict[str, Any] = Depends(verify_permission("upload")),
+):
+    item = await create_image_record(image, title, meta, current_user)
+    return serialize_image(request, item)
+
+
+@api_router.patch("/images/{image_name}")
+def api_edit_image(
+    request: Request,
+    image_name: str,
+    payload: ImageUpdatePayload,
+    current_user: dict[str, Any] = Depends(verify_permission("edit")),
+):
+    updated = update_image_record(
+        image_name=image_name,
+        current_user=current_user,
+        title=payload.title,
+        meta=payload.meta,
+    )
+    return serialize_image(request, updated)
+
+
+@api_router.delete("/images/{image_name}")
+def api_delete_image(
+    image_name: str,
+    current_user: dict[str, Any] = Depends(verify_permission("delete")),
+):
+    deleted = delete_image_record(image_name, current_user)
+    return {"deleted": deleted}
+
+
+app.include_router(api_router)
+
+
+# --------------------
+# web UI routes (optional)
+# --------------------
+
+web_router = APIRouter()
+
+
+@web_router.get("/", response_class=HTMLResponse)
+def index(request: Request, q: str = ""):
+    images = search_images(q)
     return templates.TemplateResponse(
         "index.html",
         {
             "request": request,
             "images": images,
-            "query": q
-        }
+            "query": q,
+        },
     )
 
-@app.get("/login", response_class=HTMLResponse)
+
+@web_router.get("/login", response_class=HTMLResponse)
 def login_page(request: Request):
     return templates.TemplateResponse("login.html", {"request": request})
 
-@app.post("/getjwt")
+
+@web_router.post("/getjwt")
 def get_jwt(
-    request: Request, 
+    request: Request,
     token: str = Form(...),
-    users: dict = Depends(load_users)
+    users: dict = Depends(load_users),
 ):
     user_info = users.get(token)
 
     if not user_info:
-        return templates.TemplateResponse("login.html", {
-            "request": request, 
-            "error": "Invalid Key!"
-        })
+        return templates.TemplateResponse(
+            "login.html",
+            {
+                "request": request,
+                "error": "Invalid Key!",
+            },
+        )
 
     expire = datetime.now(timezone.utc) + timedelta(days=365)
     to_encode = {"sub": token, "exp": expire}
-    encoded_jwt = jwt.encode(to_encode, os.environ["JWT_SECRET"], algorithm="HS256")
+    encoded_jwt = jwt.encode(to_encode, get_jwt_secret(), algorithm="HS256")
 
     redirect = RedirectResponse(url="/", status_code=303)
     redirect.set_cookie(
-        key="access_token", 
-        value=encoded_jwt, 
-        httponly=True, 
+        key="access_token",
+        value=encoded_jwt,
+        httponly=True,
         max_age=31536000,
-        samesite="lax"
+        samesite="lax",
     )
-    
+
     logger.info(f"User {user_info.get('name')} logged in with token.")
-    
     return redirect
 
-@app.get("/upload", response_class=HTMLResponse)
+
+@web_router.get("/upload", response_class=HTMLResponse)
 def upload_page(
     request: Request,
-    user_name: str = Depends(verify_permission("upload"))
+    current_user: dict[str, Any] = Depends(verify_permission("upload")),
 ):
     return templates.TemplateResponse(
         "upload.html",
         {
             "request": request,
-        }
+        },
     )
 
 
-@app.post("/upload")
+@web_router.post("/upload")
 async def upload_image(
-    image: UploadFile,
+    image: UploadFile = File(...),
     title: str = Form(...),
     meta: str = Form(""),
-    user_name: str = Depends(verify_permission("upload"))
+    current_user: dict[str, Any] = Depends(verify_permission("upload")),
 ):
-    ext = Path(image.filename).suffix
-    filename = f"{uuid.uuid4().hex}{ext}"
-
-    # 이미지 저장
-    image_path = IMAGES_DIR / filename
-    with open(image_path, "wb") as f:
-        f.write(await image.read())
-
-    # 메타데이터 불러오기
-    images = load_images()
-
-    # 이미지 정보 추가 (업로더 이름 포함)
-    images.append({
-        "image": filename,
-        "title": title,
-        "meta": [m.strip() for m in meta.split(",") if m.strip()],
-        "uploaded_by": user_name  # ← 사용자 이름 추가
-    })
-
-    # 저장
-    save_images(images)
-
-    logger.info(f"Upload image ({filename}, {user_name})")
-
+    await create_image_record(image, title, meta, current_user)
     return RedirectResponse("/", status_code=303)
 
 
-@app.get("/edit/{image_name}", response_class=HTMLResponse)
+@web_router.get("/edit/{image_name}", response_class=HTMLResponse)
 def edit_page(
     request: Request,
     image_name: str,
-    user_name: str = Depends(verify_permission("edit"))
+    current_user: dict[str, Any] = Depends(verify_permission("edit")),
 ):
+    safe_name = validate_image_name(image_name)
     images = load_images()
-    item = next((i for i in images if i["image"] == image_name), None)
+    item = next((i for i in images if i["image"] == safe_name), None)
 
     if not item:
         return RedirectResponse("/", status_code=303)
 
-    users = load_users()
-    current_user = users.get(next((u for u, v in users.items() if v.get("name") == user_name), None))
-
-    uploaded_by = item.get("uploaded_by")
-
-    # 일반 사용자라면 uploaded_by 체크
-    if "admin" not in current_user.get("permission", []):
-        if not uploaded_by or uploaded_by != user_name:
-            raise HTTPException(status_code=403, detail="You can only edit your own images.")
+    check_image_permission(item, current_user, "edit")
 
     return templates.TemplateResponse(
         "edit.html",
         {
             "request": request,
-            "item": item
-        }
+            "item": item,
+        },
     )
 
 
-@app.post("/edit/{image_name}")
+@web_router.post("/edit/{image_name}")
 def edit_image(
     image_name: str,
     title: str = Form(...),
     meta: str = Form(""),
-    user_name: str = Depends(verify_permission("edit"))
+    current_user: dict[str, Any] = Depends(verify_permission("edit")),
 ):
-    images = load_images()
-    item = next((i for i in images if i["image"] == image_name), None)
-
-    if not item:
-        raise HTTPException(status_code=404, detail="Image not found")
-
-    users = load_users()
-    current_user = users.get(next((u for u, v in users.items() if v.get("name") == user_name), None))
-
-    uploaded_by = item.get("uploaded_by")
-
-    # 일반 사용자라면 uploaded_by 체크
-    if "admin" not in current_user.get("permission", []):
-        if not uploaded_by or uploaded_by != user_name:
-            raise HTTPException(status_code=403, detail="You can only edit your own images.")
-
-    # 수정
-    item["title"] = title
-    item["meta"] = [m.strip() for m in meta.split(",") if m.strip()]
-
-    save_images(images)
-
-    logger.info(f"Edit image ({image_name}, {user_name})")
-
+    update_image_record(
+        image_name=image_name,
+        current_user=current_user,
+        title=title,
+        meta=meta,
+    )
     return RedirectResponse("/", status_code=303)
 
 
-@app.post("/delete/{image_name}")
-def delete_image(image_name: str, user_name: str = Depends(verify_permission("delete"))):
-    images = load_images()
-    item = next((i for i in images if i["image"] == image_name), None)
-
-    if not item:
-        raise HTTPException(status_code=404, detail="Image not found")
-
-    users = load_users()
-    current_user = users.get(next((u for u, v in users.items() if v.get("name") == user_name), None))
-
-    uploaded_by = item.get("uploaded_by")
-
-    # 일반 사용자라면 uploaded_by 체크
-    if "admin" not in current_user.get("permission", []):
-        if not uploaded_by or uploaded_by != user_name:
-            raise HTTPException(status_code=403, detail="You can only delete your own images.")
-
-    # metadata 제거
-    images = [i for i in images if i["image"] != image_name]
-    save_images(images)
-
-    # 실제 파일 삭제 (원하면 활성화 가능)
-    # image_path = IMAGES_DIR / image_name
-    # if image_path.exists():
-    #     image_path.unlink()
-    
-    logger.info(f"Delete image ({image_name}, {user_name})")
-
+@web_router.post("/delete/{image_name}")
+def delete_image(
+    image_name: str,
+    current_user: dict[str, Any] = Depends(verify_permission("delete")),
+):
+    delete_image_record(image_name, current_user)
     return RedirectResponse("/", status_code=303)
+
+
+if not DISABLE_WEB_UI:
+    app.include_router(web_router)
